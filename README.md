@@ -56,11 +56,11 @@ git clone https://github.com/JKSANJAY27/Pickup-Ready.git
 cd Pickup-Ready
 docker compose up --build
 ```
-Open **http://localhost:3000**. No `.env` and no key are needed to start. The three tabs are at the top: **Call** (first tab, the retailer's voice call), **Packer**, **Owner**.
+Open **http://localhost:3000**. No `.env` and no key are needed to start. Choose **Customer** or **Wholesaler** on the first screen. Each opens its own phone in the centre. Open Phone, then call the saved shop contact or dial the displayed demo number. Open WhatsApp to read packed-order bills and pickup OTPs. Packing desk and Owner are available in the top navigation.
 
 **Start without Docker:**
 ```bash
-cd app && node --no-warnings server/index.js     # http://localhost:3000
+cd app && npm start     # http://localhost:3000
 ```
 
 **What "key not set" means:** the Call tab talks to Google Gemini, which needs a free API key. Without one the app still starts, Packer and Owner work, and the Call tab shows **"key not set"** instead of pretending. Nothing is faked.
@@ -69,11 +69,13 @@ cd app && node --no-warnings server/index.js     # http://localhost:3000
 1. Get a free key at https://aistudio.google.com/apikey (Google AI Studio).
 2. `cp .env.example .env` and set `GEMINI_API_KEY=` to your key. Never commit `.env` (it is git-ignored).
 3. `docker compose up --build` again (or restart node with the variable set: `GEMINI_API_KEY=... node --no-warnings server/index.js`).
-4. Call tab: choose a retailer, then either
-   - **Start call (Tamil)**: Chrome listens (ta-IN), Gemini answers, your browser speaks the reply. Use Chrome. Or
-   - **Live voice call (speech-to-speech)**: Gemini Live handles the audio both ways. Use headphones to avoid echo. Or
-   - type in the box.
-   Allow the microphone when Chrome asks. Confirm an order in your own words (aama, sari, ok, anything clear); nothing is reserved until the AI judges you clearly agreed to the read-back. Say bye and the AI ends the call by itself.
+4. On the retailer phone, open Phone and call the saved shop contact. Live Tamil voice is the default. Allow the microphone when your browser asks.
+   - Open Demo controls below the phone to choose a retailer or Browser Tamil voice (Chrome).
+   - Typed conversation demo keeps the same call flow with a typed input and an explicit label.
+   - Confirm the read-back in your own words. Stock is reserved after the confirmation tool succeeds.
+   - In Packing desk, click Packing done · Send bill. A WhatsApp-style notification appears on the retailer phone.
+   - Open WhatsApp and the shop conversation to see the bill, total and pickup OTP. Reopening the inbox or refreshing keeps the bill available.
+   - The phone number and WhatsApp inbox are browser simulations. The conversation and stock actions use the actual AI and database.
 
 | Variable | Needed? | Meaning |
 |---|---|---|
@@ -81,15 +83,20 @@ cd app && node --no-warnings server/index.js     # http://localhost:3000
 | `GEMINI_TEXT_MODEL` | optional | Default `gemini-3.5-flash-lite` (verified with a real key). |
 | `GEMINI_LIVE_MODEL` | optional | Default `gemini-3.1-flash-live-preview` (verified with a real key). |
 
+Local Node runs also accept `PORT` (default `3000`) and `DB_PATH` (default `./data/pickup.db` from `app`). Docker supplies its own port and persistent database path. The optional `GEMINI_EVAL_INTERVAL_MS` controls real-model evaluation pacing and defaults to `4500`.
+
 Note: the free tier is rate limited (about 15 text requests per minute at the time of testing). A 429 error in the Call tab means wait a few seconds. Model ids come and go; `node app/scripts/spike.js` (with `GEMINI_API_KEY` set) lists what your key can call.
 
 **Tests and evaluation (Node 22):**
 ```bash
 cd app
-node --no-warnings --test server/*.test.js    # unit and integration tests, mock model, no key needed
-node --no-warnings eval/run.js                # deterministic evaluation harness, no key needed
+npm test                                    # all unit and integration tests, mock model
+npm run eval                                # deterministic metrics and workflow regressions
+    npm run eval:live                           # opt-in real Gemini text evaluation, needs key
 ```
-Reset the demo data any time with the "Reset demo data" button on the Call tab.
+The evaluation commands and their scope are described in `app/eval/README.md`.
+
+Reset the demo data using Reset demo data inside Demo controls below the phone.
 
 ## Repo map
 ```
@@ -148,3 +155,25 @@ Our plan: submit Sunday night.
 | Sarvam Saaras v4 docs (docs.sarvam.ai, Nov 27) | 22-language Indic ASR, keyterm prompting, telephony audio |
 | Phocas (2026) | 63% of distributors lose sales to stockouts |
 | Udyant, VaaniAI published pricing | Business model benchmarks |
+
+### Wholesaler voice desk and daily WhatsApp updates
+
+Start at the **Customer / Wholesaler** prototype chooser. Choose **Wholesaler**, open **Phone**, then call **Pickup Ready Registration · +91 00000 04243** from Recents or dial `0000004243` in Keypad. The customer prototype uses the separate shop number `+91 00000 04242`. Speak your shop name and contact phone to register, or speak the official product name or a shop alias, correct a named retailer’s word, add stock, or ask for the daily report. Gemini Live talks back in Tamil. It reads every proposed change back and waits for a later spoken confirmation before saving. Private retailer corrections never become global aliases. The wholesaler has separate tools and transcripts and cannot place customer orders through this voice desk.
+
+On the wholesaler phone, open **WhatsApp → Pickup Ready · Daily report**. This separate inbox automatically saves one Tamil end-of-day report at **9 PM Asia/Kolkata** each day. It includes new orders/value, packed bills/value, open packing, name corrections and unmet demand. The app must run for on-time delivery. A persisted schedule cursor catches up missed days after restart without duplicating reports. Messages remain available after refresh/restart. **Read report aloud** opens the voice assistant to read the latest saved report; **Preview today** shows live figures without overwriting the saved evening snapshot. Delivery is simulated entirely in this prototype.
+
+The naming, correction and restock forms remain under **Review records & advanced manual controls**. Existing order lines preserve their original product-name and price snapshots when catalogue names change.
+
+Run `npm run eval:golden` for the retailer/fulfilment scenario and `npm run eval:owner` for the nine-turn actual Tamil wholesaler voice scenario from `app/`. See `app/eval/README.md` for scope and prerequisites.
+
+### Register shop → WhatsApp stock-log photo → available inventory
+
+Choose **Wholesaler**, open Phone and call the registration number. Speak the shop name and contact phone; confirm the read-back. The assistant then guides you to **WhatsApp → Pickup Ready · Shop assistant → Send stock-log photo**. Upload JPG, PNG or WebP photos of handwritten inventory pages (Tamil, English or Tanglish). The configured Gemini model reads each photo into a persisted review. Photos are processed by the AI provider; they are not published or sent through real WhatsApp.
+
+Open **Review & save stock**. Check written item names, catalogue matches, sale-pack sizes, price per pack and available pack counts. New products can be created. Missing or unclear values remain blank and flagged; correct or skip them. A new item's source name can be remembered as an alias using the visible checkbox. Stock is changed only when you save the reviewed rows. Counts set **available sale packs**, excluding already-reserved order packs; they do not add the same stock again on repeat upload.
+
+For a new shop, **Start shop stock from this log** is selected: unlisted sample-catalogue items start at zero, while their names stay available for matching later pages. This cannot initialize over open reserved orders. Later photos can update only their listed rows. If stock changed during review, refresh current stock and check again before saving. A repeated photo or repeated Save does not apply stock twice. Existing bills retain their reserved names and prices.
+
+New shop registration alone does not enable orders against demo stock. After the first confirmed import, **Shop stock**, the wholesaler's voice assistant and customer order calls all read the saved database. Daily reports include imported-photo and stock-entry counts. Uploaded photos, reviews and save receipts persist after restart.
+
+No extra API key is needed beyond `GEMINI_API_KEY`. `GEMINI_TEXT_MODEL` also selects the image reader. The browser resizes photos to a 2048-pixel long edge; each server upload is limited to 6 MB and each photo to 60 extracted rows. Select up to five page photos at a time, then review each. The stock-log image path is a WhatsApp simulation as requested.

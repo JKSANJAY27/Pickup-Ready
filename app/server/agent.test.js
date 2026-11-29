@@ -92,8 +92,8 @@ test('end_call: the session ends, the pending order is not reserved, and the nex
 
 test('save_word needs a reply after the question, and the retailer\'s words', async () => {
   const { d, a } = setup(
-    call('lookup_item', { term: 'vellai', qty: 1 }), call('save_word', { term: 'vellai', product_id: 9, retailer_said: 'sari' }), say('சரி.'),
-    call('save_word', { term: 'vellai', product_id: 9, retailer_said: 'aama' }), say('சேமிச்சாச்சு.'));
+    call('lookup_item', { term: 'vellai', qty: 1 }), call('propose_word', { term: 'vellai', product_id: 9 }), call('save_word', { term: 'vellai', product_id: 9, retailer_said: 'sari' }), say('சரி.'),
+    call('save_word', { term: 'vellai', product_id: 9, retailer_said: 'aama, sakkarai' }), say('சேமிச்சாச்சு.'));
   let r = await a.turn(1, 'vellai venum');          // asked in the same turn: refused
   assert.equal(d.memory().vocab.length, 0);
   assert.ok(r.trace.some((t) => /Refused: not saving/.test(t.text)));
@@ -155,7 +155,7 @@ test('same as last time: reproduces the previous order lines from SQLite', async
   const d = new Desk(openDb(':memory:'));
   const a = new Agent(d, scripted(
     call('propose_order', { lines: [{ product_id: 9, qty: 5 }, { product_id: 11, qty: 2 }] }), say('ஆமா?'), call('confirm_order', { retailer_said: 'seri pannunga' }), say('சரி.')));
-  await a.turn(1, '5 sakkarai 2 tata tea'); await a.turn(1, 'aama');
+  await a.turn(1, '5 sakkarai 2 tata tea'); await a.turn(1, 'seri pannunga');
   assert.equal(d.orders().length, 1);
   // second call: the model asks for the last order, then proposes exactly those lines
   const llm = reactive((contents) => {

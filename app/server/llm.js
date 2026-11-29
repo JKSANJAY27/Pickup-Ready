@@ -6,16 +6,22 @@ export const geminiClient = {
   async generate({ system, contents, tools }) {
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${textModel()}:generateContent`;
     const res = await fetch(url, {
-      method: 'POST',
+      method: 'POST', signal: AbortSignal.timeout(30000),
       headers: { 'content-type': 'application/json', 'x-goog-api-key': process.env.GEMINI_API_KEY },
       body: JSON.stringify({
         systemInstruction: { parts: [{ text: system }] },
         contents,
-        tools: [{ functionDeclarations: tools }],
+        ...(tools.length ? { tools: [{ functionDeclarations: tools }] } : {}),
         generationConfig: { temperature: 0.4, maxOutputTokens: 400 },
       }),
     });
-    if (!res.ok) throw new Error(`gemini ${res.status}: ${(await res.text()).slice(0, 300)}`);
+    if (!res.ok) {
+      await res.text();
+      const error = new Error(res.status === 429 ? 'Gemini request limit reached. Wait a minute and retry.' : `Gemini service error (${res.status}). Please retry.`);
+      error.status = res.status;
+      error.retryAfter = res.headers.get('retry-after') || '60';
+      throw error;
+    }
     const data = await res.json();
     const content = data.candidates?.[0]?.content;
     if (!content) throw new Error('gemini returned no content');

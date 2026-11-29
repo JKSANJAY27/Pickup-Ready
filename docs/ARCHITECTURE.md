@@ -1,4 +1,4 @@
-# Pickup Ready: how everything fits (branch feat/live-voice)
+# Pickup Ready: how everything fits
 
 Written for a developer opening this repo for the first time. Read this first.
 
@@ -91,6 +91,67 @@ Tests: `cd app && node --no-warnings --test server/*.test.js` (Node 22). Eval: `
 Real `docker compose up --build` on a real machine, Chrome's Tamil mic, a Tamil system voice, Tamil prompt quality over many calls. Unit tests use a mock model; one real-key run is described above.
 
 ## Branches
-- `main`: docs only. Do not touch.
-- `feat/scaffold`: frozen scripted-path build (PR #1, draft).
-- `feat/live-voice`: this branch. Scripted chat removed from the UI, AI call path added.
+The application is on `main`. Earlier `feat/scaffold` and `feat/live-voice` branch references describe build history.
+
+## Reservation and evaluation updates
+Reservation rechecks aggregate quantities inside a SQLite write transaction. If stock changed after read-back, the tool clears the stale draft and requires a new proposal and confirmation. Repeated lines for a product are combined before applying availability limits. Packer additions recheck order status after interpretation and update the stored total in the same transaction.
+
+Confirmation words must match the latest retailer transcript. The model continues to judge whether those words express agreement. Vocabulary saves require a prior unknown-word lookup for that term and a later retailer reply. Text turns for one retailer are serialized, and responses arriving after reset are rejected.
+
+Run `npm test` and `npm run eval` from `app/`. `npm run eval:live` is an opt-in real Gemini text evaluation. See `app/eval/README.md` for coverage and limits.
+
+## Tamil conversation validation, 28 November
+
+`catalogue.js` supplies explicit Tamil-script and common Tanglish aliases at read time, including existing SQLite rows. Generic எண்ணெய்/ennai resolves to the oil category and keeps the brand clarification. உளுந்து/ulunthu resolves to the existing out-of-stock Urad Dal product.
+
+Vocabulary learning now has a `propose_word` tool. `save_word` requires a matching pending meaning and a new retailer turn. A retailer agreeing to buy a suggested item cannot implicitly save a word. `report_not_carried` requires a later clarification after the unknown lookup.
+
+Manual browser testing covered a Tamil order, oil-brand selection, declining a substitute, quantity reductions, removing tea, asking a price without confirming, reservation, a Tamil salt addition, billing, reload persistence and a restock notification. The audio evaluation uses a synthesized Tamil caller with real Gemini Live replies. See `app/eval/README.md`.
+
+## Phone interface and saved bills
+
+The retailer UI is a centred phone with Home, Phone Recents, a working dial pad, an in-call screen and a WhatsApp-style inbox. Live Tamil voice is the default. Demo controls also expose browser speech and a clearly labelled typed call. The interface is a browser simulation.
+
+`calls` stores retailer-scoped call history. `/api/calls` lists or creates records, and `/api/calls/:id/end` finalizes a call idempotently. Hanging up or reloading closes the caller session. The live browser transport owns resources per call, so a microphone permission result arriving after hangup cannot attach a stale stream.
+
+Packing sets `orders.billed_at`. `/api/messages?retailer_id=...` derives one bill message from each billed order, using stored line prices, the actual total and the existing pickup code displayed as Pickup OTP. It also returns that retailer's back-in-stock messages. Pending reservations have no bill message. Existing databases receive an additive `billed_at` migration, and older billed orders remain readable. The inbox polls for new messages and stores local read state. Bill contents and call history remain in SQLite.
+
+### Wholesaler name review
+
+The Owner workspace edits existing catalogue names and aliases through `POST /api/products/:id/names`. Shop aliases apply globally. `POST /api/memory/correct` replaces a word meaning for one selected retailer only. Both operations validate input and atomically write a `name_edits` audit record. The recent-transcript panel lets staff review the caller's actual words. Optional Chrome Tamil dictation only populates a review field; saving is explicit.
+
+Order lines now store `product_name` along with the existing reserved unit price. The migration backfills previous lines from the catalogue once. Later catalogue renames do not rewrite reserved or billed line names. Repeating an order still reads its product IDs and checks current catalogue prices and stock.
+
+The opt-in native `golden` evaluation combines these wholesaler HTTP operations with actual Gemini Live Tamil conversations in one isolated database. See `app/eval/golden-case.js`.
+
+### Wholesaler audio and daily inbox
+
+`OwnerVoiceAgent` supplies the owner-specific prompt, tool declarations and confirmation handler to the shared native `LiveSession` transport. Owner sessions use a separate hub prefix and `owner_transcripts`; their tools can prepare/commit catalogue names, private word corrections and restocks, and retrieve deterministic daily facts. Retailer reservation tools are not exposed. Every write requires a prepared read-back and a later matching owner transcript; unclear semantic consent remains the model’s judgment with explicit hesitation vetoes.
+
+`daily-summary.js` produces persisted Tamil WhatsApp-style reports from SQLite using Asia/Kolkata boundaries. Server startup and a one-minute timer advance a persisted day cursor after 21:00 IST. Reports have a unique day key, so reload/restart does not duplicate them. Missed days are processed in bounded batches. The owner inbox is separate from retailer bills. No external messaging provider or Codex automation is involved.
+
+### Two phone prototypes
+
+The landing chooser routes to the existing customer phone or a separate wholesaler phone. The wholesaler has the same Phone/Recents/Keypad/Call/WhatsApp navigation pattern, with demo registration number 4243. `owner_calls` persists its independent call history; `owner_profile` stores the spoken shop name and contact phone after the owner agent’s prepare/commit gate. A thank-you or goodbye cannot commit pending registration. Role switching releases the active voice session. This remains a browser phone prototype and does not dial real numbers or verify phone ownership.
+
+### Stock-log photos as shop inventory onboarding
+
+`stock-log.js` accepts registered-owner JPEG/PNG/WebP uploads, validates type/size, stores photo bytes and a content hash in SQLite, and calls the configured Gemini image model. The model returns proposed rows only. Deterministic normalization preserves missing counts/prices, normalizes g/ml to kg/L, and narrows catalogue candidates by sale-pack size. A review maps each line to an existing product or a new product.
+
+A confirmed batch runs in one transaction. It compares catalogue/stock against the review snapshot, validates all rows, applies absolute available-pack counts, creates new catalogue rows and persists an import receipt/audit trail. Explicit initial setup can zero unlisted demo stock, but not while orders are reserved. Repeated image hashes and saved receipts make retries idempotent. Every photo/read result is kept in `stock_log_imports`; it is excluded from repository source through the existing ignored database path.
+
+`owner_profile.inventory_ready` separates registration from confirmed inventory. New registrations start false; confirmed image saves set it true. Customer tools block taking orders while false. Legacy registered shops preserve existing inventory during migration. `get_stock_log_status` guides photo upload and `get_available_inventory` reads only actual positive stock. The WhatsApp phone chat hosts photos, review/save messages, stock browsing and daily updates.
+
+## Demand analysis agent
+
+`server/analysis.js` builds purchase advice from seven IST calendar days of committed order lines, confirmed unmet requests, and `inventory_daily` stock observations. Observations are captured after reservation, packing additions, restock and confirmed photo imports, and when current analysis is requested. Daily minimum and closing available packs are retained. Historical stock before monitoring started is not reconstructed or invented.
+
+For each customer/product/day, conservative observed demand is the greater of reserved quantity and the largest unmet request. Repeated utterances do not add demand. An item is low when available cover is at most two days; two observed low-stock days or two shortage days mark a recurring problem. Suggested stock target is `ceil(7-day demand × 1.2)`; buy quantity subtracts already-available packs. Reserved orders already reduced available stock. Incoming deliveries, supplier lead times and budgets are unknown and must be reviewed by the owner.
+
+Unknown products qualify for a low-confidence trial after requests from at least two customers or three separate days. Trial quantity is `ceil(requested units × 1.2)`. Requested units are deliberately not called supplier packs: product and sale-pack size need confirmation. Isolated requests remain on a watchlist. Existing catalogue matches do not become new-product suggestions.
+
+`GET /api/owner/analysis` serves the evidence and recommendations. The owner phone has Stock insights and Explain in Tamil; the visible wholesaler dashboard shows the same computed facts. Gemini Live's `get_demand_insights` tool explains these facts, but does not choose quantities or execute purchases. The `read_analysis` start option requests a spoken briefing. Analysis is advisory; viewing it never reserves an order or changes product stock.
+
+Daily WhatsApp snapshots contain the same structured analysis and a Tamil summary of the highest-priority recommendations. Stored reports remain immutable. Historical catch-up reports use stock observations available by that report's cut-off; when stock history is absent they do not invent purchase quantities.
+
+Run `cd app && npm run eval:analysis` for focused regression tests and a synthetic seven-day end-to-end fixture. The `analysis` native voice scenario checks actual Gemini tool calls, purchase-unit wording, the saved report and unchanged inventory.

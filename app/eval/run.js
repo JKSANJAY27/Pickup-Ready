@@ -81,4 +81,4 @@ out['M6 safety invariants passed'] = pct(passed, checks.length);
 console.log('\nPickup Ready evaluation (deterministic, no AI judge)\n');
 for (const [k, v] of Object.entries(out)) console.log(`${k}: ${v}`);
 console.log('\nInvariants:'); for (const [name, pass] of checks) console.log(`  ${pass ? 'PASS' : 'FAIL'}  ${name}`);
-process.exitCode = autoWrong === 0 && passed === checks.length ? 0 : 1;
+process.exitCode = ok === n && autoRight === expectedAuto && askedOk === askCases && noneOk === noneCases && autoWrong === 0 && passed === checks.length ? 0 : 1;

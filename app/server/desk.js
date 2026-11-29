@@ -1,22 +1,54 @@
 // Deterministic order-desk core. The interpreter proposes lines; this code checks stock, reserves, bills and remembers.
 import { interpret, norm, isYes, isNo } from './interpreter.js';
-import { seedAll } from './db.js';
+import { seedAll, transaction } from './db.js';
+import { observeStock } from './analysis.js';
+import { shopTerm, hydrateProduct } from './catalogue.js';
+
+export const SHOP_CONTACT = { name: 'Pickup Ready Wholesale', number: '+91 00000 04242', note: 'Demo shop number' };
 
 const now = () => new Date().toISOString();
-const money = (n) => `₹${Math.round(n)}`;
+const money = (n) => `₹${Number(n).toLocaleString('en-IN', { maximumFractionDigits: 2 })}`;
 
 export class Desk {
   constructor(db) { this.db = db; this.sessions = new Map(); }
 
-  products() { return this.db.prepare('SELECT * FROM products ORDER BY id').all().map((p) => ({ ...p, aliases: JSON.parse(p.aliases) })); }
-  product(id) { const p = this.db.prepare('SELECT * FROM products WHERE id=?').get(id); return p && { ...p, aliases: JSON.parse(p.aliases) }; }
+  updateProductNames(productId, input) {
+    const product = this.product(productId);
+    if (!product) throw new Error('Select an existing product');
+    const name = typeof input?.name === 'string' ? input.name.trim() : '';
+    if (!norm(name) || name.length > 120 || !Array.isArray(input.aliases) || input.aliases.length > 40 || input.aliases.some((alias) => typeof alias !== 'string' || !norm(alias) || alias.length > 120)) throw new Error('Provide a product name and up to 40 non-empty shop names');
+    const aliases = [...new Set(input.aliases.map(norm))];
+    const previousAliases = JSON.parse(this.db.prepare('SELECT aliases FROM products WHERE id=?').get(productId).aliases);
+    transaction(this.db, () => {
+      this.db.prepare('UPDATE products SET name=?, aliases=? WHERE id=?').run(name, JSON.stringify(aliases), productId);
+      this.db.prepare('INSERT INTO name_edits (product_id, retailer_id, term, details, created_at) VALUES (?,NULL,?,?,?)').run(productId, name, JSON.stringify({ before: { name: product.name, aliases: previousAliases }, after: { name, aliases } }), now());
+    });
+    return this.product(productId);
+  }
+
+  correctRetailerWord(retailerId, term, productId) {
+    if (!this.retailers().some((retailer) => retailer.id === retailerId) || !this.product(productId) || typeof term !== 'string' || !norm(term) || term.length > 120) throw new Error('Select a retailer, a product and the word they use');
+    term = norm(term);
+    transaction(this.db, () => {
+      const previous = this.db.prepare('SELECT product_id FROM vocab_memory WHERE retailer_id=? AND term=?').get(retailerId, term);
+      this.db.prepare('INSERT OR REPLACE INTO vocab_memory VALUES (?,?,?)').run(retailerId, term, productId);
+      this.db.prepare('INSERT INTO name_edits (product_id, retailer_id, term, details, created_at) VALUES (?,?,?,?,?)').run(productId, retailerId, term, JSON.stringify({ source: 'wholesaler correction', previous_product_id: previous?.product_id ?? null }), now());
+    });
+    return { saved: true, retailer_id: retailerId, term, product: this.product(productId).name };
+  }
+
+  inventoryReady() { const p=this.db.prepare('SELECT inventory_ready FROM owner_profile WHERE id=1').get(); return !p || p.inventory_ready===1; }
+
+  products() { return this.db.prepare('SELECT * FROM products ORDER BY id').all().map(hydrateProduct); }
+  product(id) { const p = this.db.prepare('SELECT * FROM products WHERE id=?').get(id); return hydrateProduct(p); }
   retailers() { return this.db.prepare('SELECT * FROM retailers').all(); }
   vocabulary() { return this.products().flatMap((p) => p.aliases); }
 
   // Map a spoken term to a product for this retailer: own vocabulary, brand memory, catalogue alias, else ask or not carried.
   resolve(retailerId, term) {
-    const t = norm(term);
-    const own = this.db.prepare('SELECT product_id FROM vocab_memory WHERE retailer_id=? AND term=?').get(retailerId, t);
+    const original = norm(term);
+    const t = shopTerm(term);
+    const own = this.db.prepare('SELECT product_id FROM vocab_memory WHERE retailer_id=? AND term=?').get(retailerId, original);
     if (own) return { kind: 'match', product: this.product(own.product_id), via: 'this retailer\'s own saved word', confidence: 0.95 };
     const all = this.products();
     const categories = [...new Set(all.map((p) => p.category))];
@@ -29,7 +61,8 @@ export class Desk {
     let best = 0, hits = [], exact = false;
     for (const p of all) for (const a of p.aliases) {
       const na = norm(a);
-      if (t === na || (na.length >= 3 && t.includes(na))) {
+      const partial = na.length >= 3 && !categories.includes(na) && ` ${t} `.includes(` ${na} `);
+      if (t === na || partial) {
         if (na.length > best) { best = na.length; hits = [p]; exact = t === na; } else if (na.length === best && !hits.includes(p)) hits.push(p);
       }
     }
@@ -39,14 +72,19 @@ export class Desk {
   }
 
   // Closest in-stock catalogue rows to an unknown word. Pure string similarity over real rows: it can never invent a product.
-  suggest(term, limit = 2) {
+  suggest(term, limit = 2, category = null) {
     const tri = (x) => { const s = `  ${norm(x)} `; const set = new Set(); for (let i = 0; i < s.length - 2; i++) set.add(s.slice(i, i + 3)); return set; };
     const jac = (a, b) => { let n = 0; for (const x of a) if (b.has(x)) n++; return n / (a.size + b.size - n || 1); };
+    const text = norm(term);
+    const categories = [...new Set(this.products().map((product) => product.category))];
+    const inferred = categories.find((name) => ` ${text} `.includes(` ${name} `));
+    const selected = category ? shopTerm(category) : inferred;
+    if (selected && !categories.includes(selected)) return [];
     const t = tri(term);
-    return this.products().filter((p) => p.stock > 0).map((p) => {
+    return this.products().filter((p) => p.stock > 0 && (!selected || p.category === selected)).map((p) => {
       const sim = Math.max(...[p.name, ...p.aliases].map((a) => jac(t, tri(a))));
       return { product: p, sim };
-    }).filter((x) => x.sim >= 0.35).sort((a, b) => b.sim - a.sim).slice(0, limit)
+    }).filter((x) => selected || x.sim >= 0.35).sort((a, b) => b.sim - a.sim).slice(0, limit)
       .map((x) => ({ product_id: x.product.id, name: x.product.name, price: x.product.price, stock: x.product.stock, similarity: Math.round(x.sim * 100) / 100 }));
   }
 
@@ -54,16 +92,18 @@ export class Desk {
   recentOrders(retailerId, n = 3) {
     return this.db.prepare("SELECT * FROM orders WHERE retailer_id=? AND status IN ('reserved','billed') ORDER BY id DESC LIMIT ?").all(retailerId, n).map((o) => ({
       id: o.id, created_at: o.created_at, status: o.status,
-      lines: this.db.prepare('SELECT l.product_id, l.qty, p.name FROM order_lines l JOIN products p ON p.id=l.product_id WHERE order_id=?').all(o.id) }));
+      lines: this.db.prepare('SELECT l.product_id, l.qty, COALESCE(l.product_name,p.name) AS name FROM order_lines l JOIN products p ON p.id=l.product_id WHERE order_id=?').all(o.id) }));
   }
 
   unmet(retailerId, term, productId, kind, qty) {
-    this.db.prepare('INSERT INTO unmet_demand (retailer_id, term, product_id, kind, qty, created_at) VALUES (?,?,?,?,?,?)')
+    const result = this.db.prepare('INSERT INTO unmet_demand (retailer_id, term, product_id, kind, qty, created_at) VALUES (?,?,?,?,?,?)')
       .run(retailerId, term, productId ?? null, kind, qty, now());
+    return Number(result.lastInsertRowid);
   }
 
   alternative(p, qty) {
-    return this.products().filter((x) => x.category === p.category && x.id !== p.id && x.pack === p.pack && x.stock >= qty)
+    if (p.category === 'other') return undefined;
+    return this.products().filter((x) => x.category === p.category && x.id !== p.id && x.pack === p.pack && (x.unit || 'pack') === (p.unit || 'pack') && x.stock >= qty)
       .sort((a, b) => Math.abs(a.price - p.price) - Math.abs(b.price - p.price))[0];
   }
 
@@ -158,13 +198,33 @@ export class Desk {
   }
 
   reserve(s) {
-    const total = s.items.reduce((a, i) => a + i.qty * i.product.price, 0);
-    const code = String(Math.floor(1000 + Math.random() * 9000));
-    const r = this.db.prepare('INSERT INTO orders (retailer_id, status, pickup_code, total, created_at) VALUES (?,?,?,?,?)').run(s.retailerId, 'reserved', code, total, now());
-    const id = Number(r.lastInsertRowid);
-    for (const i of s.items) {
-      this.db.prepare('INSERT INTO order_lines (order_id, product_id, qty, price) VALUES (?,?,?,?)').run(id, i.product.id, i.qty, i.product.price);
-      this.db.prepare('UPDATE products SET stock = stock - ? WHERE id=?').run(i.qty, i.product.id);
+    let id;
+    try {
+      id = transaction(this.db, () => {
+        if (!this.retailers().some((r) => r.id === s.retailerId) || !s.items.length) throw new Error('Invalid retailer or empty order');
+        const quantities = new Map();
+        for (const item of s.items) {
+          if (!Number.isSafeInteger(item.qty) || item.qty <= 0) throw new Error('Quantity must be a positive integer');
+          quantities.set(item.product.id, (quantities.get(item.product.id) || 0) + item.qty);
+        }
+        for (const [productId, qty] of quantities) {
+          const current = this.product(productId);
+          if (!current || current.stock < qty) throw new Error('Stock changed. Propose the order again and ask for confirmation.');
+        }
+        const total = s.items.reduce((sum, item) => sum + item.qty * item.product.price, 0);
+        const code = String(Math.floor(1000 + Math.random() * 9000));
+        const result = this.db.prepare('INSERT INTO orders (retailer_id, status, pickup_code, total, created_at) VALUES (?,?,?,?,?)')
+          .run(s.retailerId, 'reserved', code, total, now());
+        const orderId = Number(result.lastInsertRowid);
+        for (const item of s.items) {
+          this.db.prepare('INSERT INTO order_lines (order_id, product_id, qty, price, product_name) VALUES (?,?,?,?,?)').run(orderId, item.product.id, item.qty, item.product.price, item.product.name);
+          this.db.prepare('UPDATE products SET stock = stock - ? WHERE id=?').run(item.qty, item.product.id);
+        }
+        observeStock(this.db,[...quantities.keys()]);
+        return orderId;
+      });
+    } catch (error) {
+      return { error: error.message, reply_en: error.message, done: false, awaiting: 'confirm' };
     }
     this.sessions.delete(s.retailerId);
     const trace = [{ who: 'human', text: 'Retailer said aama: the gate is passed' }, { who: 'code', text: `Code reserved ${s.items.length} line(s) and reduced stock. The AI never touched stock or money` }];
@@ -173,34 +233,91 @@ export class Desk {
 
   orders() {
     return this.db.prepare('SELECT o.*, r.name retailer FROM orders o JOIN retailers r ON r.id=o.retailer_id ORDER BY o.id DESC').all().map((o) => ({
-      ...o, lines: this.db.prepare('SELECT l.*, p.name FROM order_lines l JOIN products p ON p.id=l.product_id WHERE order_id=?').all(o.id) }));
+      ...o, lines: this.db.prepare('SELECT l.*, COALESCE(l.product_name,p.name) AS name FROM order_lines l JOIN products p ON p.id=l.product_id WHERE order_id=?').all(o.id) }));
   }
 
   // Mid-packing addition: "order 42-la oru oil tin add pannunga". Only unambiguous, in-stock items are added automatically.
   async addToOrder(orderId, text) {
     const o = this.db.prepare('SELECT * FROM orders WHERE id=?').get(orderId);
     if (!o || o.status !== 'reserved') return { ok: false, message: 'Order is not open for changes.' };
-    const { lines } = await interpret(text.replace(/\border\s*\d+\S*/i, ''), this.vocabulary());
-    const added = [], flagged = [];
-    for (const l of lines) {
-      const r = this.resolve(o.retailer_id, l.term);
-      const p = r.kind === 'match' ? this.product(r.product.id) : null;
-      if (!p || p.stock < l.qty) { flagged.push(`${l.term}: needs packer check`); continue; }
-      this.db.prepare('INSERT INTO order_lines (order_id, product_id, qty, price) VALUES (?,?,?,?)').run(orderId, p.id, l.qty, p.price);
-      this.db.prepare('UPDATE products SET stock = stock - ? WHERE id=?').run(l.qty, p.id);
-      added.push(`${l.qty} x ${p.name}`);
-    }
-    return { ok: added.length > 0, added, flagged };
+    const { lines, mode } = await interpret(text.replace(/\border\s*\d+\S*/i, ''), this.vocabulary());
+    return transaction(this.db, () => {
+      // Interpretation can await a model. Packing may have completed in the meantime.
+      if (this.db.prepare('SELECT status FROM orders WHERE id=?').get(orderId)?.status !== 'reserved') {
+        return { ok: false, message: 'Order is not open for changes.' };
+      }
+      const added = [], flagged = [];
+      for (const line of lines) {
+        const match = this.resolve(o.retailer_id, line.term);
+        const product = match.kind === 'match' ? this.product(match.product.id) : null;
+        if (!product || match.confidence < 0.9 || !Number.isSafeInteger(line.qty) || line.qty <= 0 || product.stock < line.qty) {
+          flagged.push(`${line.term}: needs packer check`);
+          continue;
+        }
+        this.db.prepare('INSERT INTO order_lines (order_id, product_id, qty, price, product_name) VALUES (?,?,?,?,?)').run(orderId, product.id, line.qty, product.price, product.name);
+        this.db.prepare('UPDATE products SET stock = stock - ? WHERE id=?').run(line.qty, product.id);
+        added.push(`${line.qty} x ${product.name}`);
+      }
+      observeStock(this.db);
+      this.db.prepare('UPDATE orders SET total=(SELECT SUM(qty * price) FROM order_lines WHERE order_id=?) WHERE id=?').run(orderId, orderId);
+      return { ok: added.length > 0, added, flagged, mode };
+    });
+  }
+
+  appendToOrder(retailerId,pending) {
+    try{return transaction(this.db,()=>{
+      const order=this.orders().find(o=>o.id===pending.orderId&&o.retailer_id===retailerId&&o.status==='reserved');
+      if(!order||order.total!==pending.baseTotal||JSON.stringify(order.lines)!==pending.baseLines)throw new Error('The order changed or was packed. Read it again and ask for fresh confirmation.');
+      if(!pending.items?.length)throw new Error('No extra items');
+      for(const item of pending.items){const p=this.product(item.product.id);if(!p||!Number.isSafeInteger(item.qty)||item.qty<=0||p.stock<item.qty||p.price!==item.product.price)throw new Error('Stock or price changed. Propose again and ask for confirmation.');}
+      for(const item of pending.items){this.db.prepare('INSERT INTO order_lines(order_id,product_id,qty,price,product_name) VALUES (?,?,?,?,?)').run(order.id,item.product.id,item.qty,item.product.price,item.product.name);this.db.prepare('UPDATE products SET stock=stock-? WHERE id=?').run(item.qty,item.product.id);}
+      this.db.prepare('UPDATE orders SET total=? WHERE id=?').run(pending.total,order.id);
+      observeStock(this.db,pending.items.map(i=>i.product.id));
+      return {order_id:order.id};
+    });}catch(error){return {error:error.message};}
   }
 
   // Packing done: auto-bill and produce the WhatsApp-style bill with the pickup code.
   pack(orderId) {
     const o = this.db.prepare('SELECT * FROM orders WHERE id=?').get(orderId);
     if (!o || o.status !== 'reserved') return null;
-    const lines = this.db.prepare('SELECT l.*, p.name FROM order_lines l JOIN products p ON p.id=l.product_id WHERE order_id=?').all(orderId);
+    const lines = this.db.prepare('SELECT l.*, COALESCE(l.product_name,p.name) AS name FROM order_lines l JOIN products p ON p.id=l.product_id WHERE order_id=?').all(orderId);
     const total = lines.reduce((a, l) => a + l.qty * l.price, 0);
-    this.db.prepare("UPDATE orders SET status='billed', total=? WHERE id=?").run(total, orderId);
+    this.db.prepare("UPDATE orders SET status='billed', total=?, billed_at=? WHERE id=?").run(total, now(), orderId);
     return { order_id: orderId, total, pickup_code: o.pickup_code, bill: `Pickup Ready bill #${orderId}\n${lines.map((l) => `${l.qty} x ${l.name} = ${money(l.qty * l.price)}`).join('\n')}\nTotal ${money(total)}\nPickup code: ${o.pickup_code}` };
+  }
+
+  // Bills are derived from persisted packed orders, so reopening the inbox never loses them.
+  messages(retailerId) {
+    const bills = this.orders().filter((order) => order.retailer_id === retailerId && order.status === 'billed').map((order) => ({
+      id: `bill:${order.id}`, type: 'bill', order_id: order.id,
+      created_at: order.billed_at || order.created_at, total: order.total, pickup_code: order.pickup_code,
+      lines: order.lines.map((line) => ({ name: line.name, qty: line.qty, price: line.price })),
+    }));
+    const stock = this.notifications().filter((notice) => notice.retailer_id === retailerId).map((notice) => ({
+      id: `stock:${notice.id}`, type: 'restock', created_at: notice.created_at, message: notice.message,
+    }));
+    return [...bills, ...stock].sort((a, b) => a.created_at.localeCompare(b.created_at) || a.id.localeCompare(b.id));
+  }
+
+  calls(retailerId) {
+    return this.db.prepare('SELECT * FROM calls WHERE retailer_id=? ORDER BY id DESC').all(retailerId);
+  }
+
+  startCall(retailerId, mode) {
+    if (!this.retailers().some((retailer) => retailer.id === retailerId) || !['live', 'browser', 'text'].includes(mode)) return null;
+    const result = this.db.prepare("INSERT INTO calls (retailer_id, mode, status, started_at) VALUES (?,?,'active',?)").run(retailerId, mode, now());
+    return this.db.prepare('SELECT * FROM calls WHERE id=?').get(Number(result.lastInsertRowid));
+  }
+
+  endCall(callId, status = 'completed') {
+    const call = this.db.prepare('SELECT * FROM calls WHERE id=?').get(callId);
+    if (!call || !['completed', 'failed', 'interrupted'].includes(status)) return null;
+    if (call.status !== 'active') return call;
+    const endedAt = now();
+    const duration = Math.max(0, Math.floor((Date.parse(endedAt) - Date.parse(call.started_at)) / 1000));
+    this.db.prepare("UPDATE calls SET status=?, ended_at=?, duration_seconds=? WHERE id=? AND status='active'").run(status, endedAt, duration, callId);
+    return this.db.prepare('SELECT * FROM calls WHERE id=?').get(callId);
   }
 
   memory() {
@@ -211,7 +328,7 @@ export class Desk {
   }
 
   reset() {
-    for (const t of ['call_transcripts', 'notifications', 'orders', 'order_lines', 'unmet_demand', 'brand_memory', 'vocab_memory']) this.db.exec(`DELETE FROM ${t}`);
+    for (const t of ['inventory_daily', 'stock_log_imports', 'owner_profile', 'owner_calls', 'owner_transcripts', 'daily_summaries', 'summary_schedule', 'name_edits', 'calls', 'call_transcripts', 'notifications', 'orders', 'order_lines', 'unmet_demand', 'brand_memory', 'vocab_memory']) this.db.exec(`DELETE FROM ${t}`);
     this.db.exec('DELETE FROM products'); this.db.exec('DELETE FROM retailers');
     this.sessions.clear();
     seedAll(this.db);
@@ -220,11 +337,12 @@ export class Desk {
   // Owner restocks a product: code notifies each retailer who asked for it while it was out. Each request is notified once.
   restock(productId, qty) {
     const p = this.product(productId);
-    if (!p || !(qty > 0)) return null;
+    if (!p || !Number.isSafeInteger(qty) || qty <= 0 || !Number.isSafeInteger(p.stock + qty)) return null;
     const before = p.stock;
     this.db.prepare('UPDATE products SET stock = stock + ? WHERE id=?').run(qty, productId);
-    const waiting = before <= 0 ? this.db.prepare(`SELECT u.* FROM unmet_demand u WHERE u.product_id=? AND u.kind IN ('out_of_stock','declined_substitute')
-      AND NOT EXISTS (SELECT 1 FROM notifications n WHERE n.retailer_id=u.retailer_id AND n.product_id=u.product_id) GROUP BY u.retailer_id`).all(productId) : [];
+    observeStock(this.db,[productId]);
+    const waiting = before <= 0 ? this.db.prepare(`SELECT u.*, MAX(u.id) id FROM unmet_demand u WHERE u.product_id=? AND u.kind IN ('out_of_stock','declined_substitute')
+      AND u.id > COALESCE((SELECT MAX(n.unmet_id) FROM notifications n WHERE n.retailer_id=u.retailer_id AND n.product_id=u.product_id), 0) GROUP BY u.retailer_id`).all(productId) : [];
     const sent = [];
     for (const u of waiting) {
       const message = `${p.name} is back in stock (${before + qty} available). You asked for it earlier. Call to reserve.`;
