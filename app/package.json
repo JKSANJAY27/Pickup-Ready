@@ -3,7 +3,20 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "scripts": { "start": "node server/index.js", "test": "node --test server/desk.test.js",
-    "eval": "node eval/run.js" },
-  "engines": { "node": ">=22.13" }
+  "scripts": {
+    "start": "node --env-file-if-exists=../.env server/index.js",
+    "test": "node --test server/*.test.js",
+    "eval": "node eval/run.js && node --test eval/workflows.test.js",
+    "eval:live": "node --env-file-if-exists=../.env eval/live.js",
+    "eval:voice": "node --env-file-if-exists=../.env eval/voice.js",
+    "eval:golden": "node --env-file-if-exists=../.env eval/voice.js ./data/golden golden",
+    "eval:owner": "node --env-file-if-exists=../.env eval/voice.js ./data/owner-voice owner",
+    "eval:photo": "node --env-file-if-exists=../.env eval/photo.js",
+    "eval:owner-photo": "node --env-file-if-exists=../.env eval/voice.js ./data/owner-photo owner_photo",
+    "eval:analysis": "node --test server/analysis.test.js && node eval/analysis.js",
+    "eval:analysis:voice": "node --env-file-if-exists=../.env eval/voice.js ./data/analysis-voice analysis"
+  },
+  "engines": {
+    "node": ">=22.13"
+  }
 }

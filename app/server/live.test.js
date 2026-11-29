@@ -40,6 +40,7 @@ test('live: confirm needs a retailer reply after the read-back, then works with 
   await tool(ws, 'confirm_order', { retailer_said: 'sari' });   // model confirms with no reply from the retailer yet
   assert.ok(lastResp(ws).error);
   assert.equal(desk.orders().length, 0);
+  await ws.push({ serverContent: { outputTranscription: { text: '5 Sugar, 230. சரியா?' }, turnComplete: true } });
   said(ws, 'seri pannunga');                                      // the retailer's reply, any words
   await tool(ws, 'confirm_order', { retailer_said: 'seri pannunga' });
   assert.equal(lastResp(ws).status, 'reserved');
@@ -91,4 +92,54 @@ test('live: binary (Blob) frames from Node WebSocket are decoded', async () => {
   const { ws, events } = setup();
   await ws.onmessage({ data: new Blob([JSON.stringify({ setupComplete: {} })]) });
   assert.ok(events.some((e) => e.type === 'ready'));
+});
+
+test('live: late fragments from the original utterance cannot become a confirmation turn', async () => {
+  const { ws, desk, live } = setup();
+  await said(ws, '5 sakkarai');
+  await tool(ws, 'propose_order', { lines: [{ product_id: 9, qty: 5 }] });
+  await said(ws, ' venum');
+  await tool(ws, 'confirm_order', { retailer_said: '5 sakkarai venum' });
+  assert.equal(live.s.turn, 1);
+  assert.equal(desk.orders().length, 0);
+  assert.ok(lastResp(ws).error);
+  const rows = desk.db.prepare("SELECT text FROM call_transcripts WHERE role='retailer'").all();
+  assert.deepEqual(rows.map((row) => row.text), ['5 sakkarai venum']);
+  await ws.push({ serverContent: { outputTranscription: { text: 'மொத்தம் 230, சரியா?' }, turnComplete: true } });
+  await said(ws, 'சரி');
+  await tool(ws, 'confirm_order', { retailer_said: 'சரி' });
+  assert.equal(lastResp(ws).status, 'reserved');
+});
+
+test('live: new sessions carry saved words and past orders, and repeat tools refresh prices', async () => {
+  const desk = new Desk(openDb(':memory:'));
+  desk.db.prepare('INSERT INTO vocab_memory VALUES (1,?,19)').run('theni maavu');
+  desk.reserve({ retailerId: 1, items: [{ product: desk.product(9), qty: 2 }], mode: 'fixture' });
+  desk.db.prepare('UPDATE products SET price=50 WHERE id=9').run();
+  const agent = new Agent(desk, {}); const ws = fakeSocket();
+  const live = new LiveSession({ agent, retailerId: 1, key: 'fake', emit: () => {}, connect: () => ws });
+  ws.onopen();
+  assert.match(ws.sent[0].setup.systemInstruction.parts[0].text, /theni maavu/);
+  assert.match(ws.sent[0].setup.systemInstruction.parts[0].text, /2 x Sugar 1kg/);
+  await said(ws, 'same as last time');
+  await tool(ws, 'get_last_order', {});
+  assert.equal(lastResp(ws).lines[0].price, 50);
+  assert.equal(lastResp(ws).lines[0].stock, 198);
+  live.close(); desk.db.close();
+});
+
+test('live: explicit caller goodbye hangs up after speech even when the model omits end_call', async () => {
+  const { ws, live, desk, events } = setup();
+  await ws.push({ setupComplete: {} });
+  await said(ws, '2 sakkarai');
+  await tool(ws, 'propose_order', { lines: [{ product_id: 9, qty: 2 }] });
+  await ws.push({ serverContent: { outputTranscription: { text: '92 ரூபாய். உறுதி செய்யலாமா?' }, turnComplete: true } });
+  await said(ws, 'Ipu order vendam anne rathu pannunga appuram kurpiduren nandri pai.');
+  await ws.push({ serverContent: { outputTranscription: { text: 'சரிங்க அண்ணே, நன்றி!' } } });
+  assert.equal(live.closed, false, 'closed before the spoken reply finished');
+  await ws.push({ serverContent: { turnComplete: true } });
+  assert.equal(live.closed, true);
+  assert.equal(live.s.pending, null);
+  assert.equal(desk.orders().length, 0);
+  assert.ok(events.some((event) => event.type === 'call_ended'));
 });

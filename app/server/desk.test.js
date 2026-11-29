@@ -1,3 +1,5 @@
+// Keep deterministic checks independent of any developer API key.
+delete process.env.GEMINI_API_KEY;
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { openDb } from './db.js';
@@ -108,4 +110,18 @@ test('restock insight: counts distinct retailers, hides restocked items, ignores
   assert.equal(ins[0].item, 'Urad Dal 1kg'); // most retailers first
   d.restock(7, 10);
   assert.ok(!d.insights().some((i) => i.item === 'Urad Dal 1kg')); // no longer out of stock
+});
+
+
+test('Tamil ragi name resolves imported stock and asks when sale packs differ', () => {
+  const d = fresh();
+  const add = (name, pack) => d.db.prepare('INSERT INTO products(name,category,aliases,pack,unit,price,stock) VALUES (?,?,?,?,?,?,?)').run(name,'flour','[]',pack,'kg',35,8);
+  const id = Number(add('Ragi Flour 0.5kg',0.5).lastInsertRowid);
+  for (const term of ['ராகி மாவு','கேழ்வரகு மாவு','ragi maavu']) {
+    const result = d.resolve(1,term);
+    assert.equal(result.kind,'match');
+    assert.equal(result.product.id,id);
+  }
+  add('Ragi Flour 1kg',1);
+  assert.equal(d.resolve(1,'ராகி மாவு').kind,'ask');
 });
