@@ -5,8 +5,6 @@ Written for a developer opening this repo for the first time. Read this first.
 ## What it is
 A voice order desk for Tamil wholesale provisions shops. A retailer talks (Tamil, Tanglish, mixed). The AI talks back and takes the order. Nothing is reserved until the AI judges that the retailer clearly agreed to the read-back (aama, sari, ok, any wording). Then stock is reserved and the order goes to a packer queue, so the retailer only travels when the order is ready.
 
-Round 2 theme: Scaler x WisprFlow, voice-first product. Deadline Nov 30 11:59 PM IST.
-
 ## The one idea: AI is the voice, code is the hands
 ```
  retailer speech

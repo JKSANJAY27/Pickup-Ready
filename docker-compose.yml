@@ -1,15 +1,18 @@
+# docker compose up --build   ->   http://localhost:3000
+# No .env is needed. Optional: copy .env.example to .env to enable the live AI call (GEMINI_API_KEY).
 services:
   app:
     build: ./app
     ports:
       - "3000:3000"
-    # .env is optional: the app starts and shows its main screen without it.
-    env_file:
-      - path: .env
-        required: false
     environment:
       PORT: "3000"
+      DB_PATH: /data/pickup.db
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GEMINI_TEXT_MODEL: ${GEMINI_TEXT_MODEL:-}
+      GEMINI_LIVE_MODEL: ${GEMINI_LIVE_MODEL:-}
     volumes:
       - pickup-data:/data
+    restart: unless-stopped
 volumes:
   pickup-data:
